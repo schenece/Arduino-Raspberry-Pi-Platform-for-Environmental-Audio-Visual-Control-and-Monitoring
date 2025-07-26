@@ -114,7 +114,9 @@ void update() {
     }
 
     // Clamp to safe range before use
-    if (delayTimeUs < delayForBrightestUs || delayTimeUs > delayForDarkestUs) {
+    if (delayTimeUs < delayForBrightestUs) {
+      delayTimeUs = delayForBrightestUs;
+    } else if (delayTimeUs > delayForDarkestUs) {
       delayTimeUs = delayForDarkestUs;
     }
 

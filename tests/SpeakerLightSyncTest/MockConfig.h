@@ -1,0 +1,7 @@
+#pragma once
+
+#define DFPLAYER_BUSY_PIN 4
+#define DFPLAYER_SERIAL_BAUD 9600
+#define DEFAULT_VOLUME 18
+#define DEBUG_MODE_SPEAKER true
+#define DEBUG_VERBOSE false
