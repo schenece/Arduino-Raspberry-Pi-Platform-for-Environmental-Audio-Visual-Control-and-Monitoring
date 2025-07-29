@@ -16,6 +16,7 @@ namespace Speaker {
         IDLE,
         PLAYING,
         PAUSED,
+        WAITING,
         UNKNOWN
     };
 

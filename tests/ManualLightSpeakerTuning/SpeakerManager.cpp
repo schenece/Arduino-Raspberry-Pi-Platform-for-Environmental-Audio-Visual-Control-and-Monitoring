@@ -1,6 +1,23 @@
 #include "SpeakerManager.h"
 
 namespace Speaker {
+
+  bool delayEnabled = true;  // ← Set to false during manual tuning
+  void setDelayEnabled(bool enabled) {
+      delayEnabled = enabled;
+  }
+
+  constexpr int DELAYS[] = {
+		  2100, 3100, 2000, 2500, 2600, 1800, 2400, 2100, 1900, 2100,
+		  2700, 2900, 2000, 2000, 2200, 2300, 2500, 3300, 2800, 1700,
+		  2800, 2100, 1500, 4000, 2900
+		};
+  constexpr int TOTAL_DELAYS = sizeof(DELAYS) / sizeof(DELAYS[0]);
+
+  unsigned long waitStartTime = 0;
+  unsigned long waitDurationMillis = 0;
+  int lastDelayIndex = -1;
+
   int currentTrack = 1;
   int targetPlayCount = 1;
   int completedPlayCount = 0;
@@ -32,6 +49,7 @@ namespace Speaker {
       switch (state) {
           case IDLE: return "IDLE";
           case PLAYING: return "PLAYING";
+          case WAITING: return "WAITING";
           case PAUSED: return "PAUSED";
           default: return "UNKNOWN";
       }
@@ -90,12 +108,12 @@ namespace Speaker {
 
   void pauseTrack() {
     player.pause();
-    enterState(PAUSED);;
+    enterState(PAUSED);
   }
 
   void resumeTrack() {
     player.start(); 
-    enterState(PLAYING);;
+    enterState(PLAYING);
   }
 
   int selectNextTrack() {
@@ -112,36 +130,74 @@ namespace Speaker {
 
   SpeakerState updateSpeakerState() {
     switch (currentState) {
+      
       case IDLE:
         // No automatic action; waits for controller to explicitly call startPlayback()
         break;
-      case PLAYING:
-        if (!playbackStarted) {        // Wait until playback has truly started
+      
+      case PLAYING: {
+        // Wait until playback has truly started
+        if (!playbackStarted) {        
           if (isPlaying()) {
               playbackStarted = true;  // Detect that playback has begun
           }
           return currentState;
         }         
 
+        // Still playing — do nothing
         if (isPlaying()) {
-            return currentState;       // STILL playing — do nothing
+            return currentState;
         }
 
         // Playback finished
         completedPlayCount++;
+
+        // Delay is NOT enabled — skip delay and either end or continue
+        if (!delayEnabled) {
+            if (completedPlayCount >= targetPlayCount) {
+                enterState(IDLE);
+            } else {
+                playTrack();
+                playbackStarted = false;
+            }
+            return currentState;
+        }
+
+        // Delay is enabled — move to WAITING state
+        int delayIndex = getRandom(0, TOTAL_DELAYS - 1, lastDelayIndex);
+        Serial.print("[Speaker] Selected delay index: ");
+        Serial.println(delayIndex);
+        waitDurationMillis = DELAYS[delayIndex];
+        waitStartTime = millis();
+        lastDelayIndex = delayIndex;
+
+        enterState(WAITING);
+        return currentState;
+      }
+
+        // In C++ switch blocks:
+	          // If you don’t return from a case, you must use 'break;' to prevent fall-through into the next case.
+	          // But if you already return, control never reaches 'break;' anyway — the function ends right there.
+      
+      case WAITING:
+        if (millis() - waitStartTime < waitDurationMillis) {
+            return currentState;  // Still waiting
+        }
         if (completedPlayCount >= targetPlayCount) {
             enterState(IDLE);
         } else {
             playTrack();
             playbackStarted = false;
+            enterState(PLAYING);
         }
-        break;
+        return currentState;
+
       case PAUSED:
         // No automatic action; waits for controller to explicitly call pauseTrack()
         break;
       default:
         Serial.println("[Warning] Unknown speaker state.");
-        enterState(IDLE);;
+        enterState(IDLE);
         break;
       }
 
