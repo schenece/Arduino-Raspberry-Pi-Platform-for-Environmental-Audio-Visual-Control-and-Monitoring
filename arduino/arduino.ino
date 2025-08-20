@@ -9,6 +9,9 @@
 
 RtcScheduler::ActiveWindow window;
 
+// Tracks whether a USB serial connection is currently attached
+static bool gSerialAttached = false;
+
 void setup() {
   Serial.begin(115200);
   randomSeed(analogRead(A0));
@@ -16,6 +19,15 @@ void setup() {
   unsigned long serialWaitStart = millis();
   while (!Serial && millis() - serialWaitStart < 2000) {
     delay(10);  // Wait for serial for 2 seconds max
+  }
+
+  // Remember initial attachment state
+  gSerialAttached = (bool)Serial;
+  // Safety: if Serial is already attached at boot, immediately enter DEBUG and silence outputs
+  if (gSerialAttached) {
+    DEBUG_MODE = true;
+    SystemManager::forceSystemState(SystemManager::IDLE);
+    Serial.println("[Auto] Serial attached: entering DEBUG mode and forcing IDLE for safety.");
   }
 
   // Print current debug flags
@@ -29,6 +41,10 @@ void setup() {
   RtcScheduler::begin();         // initialize RTC
 
   SdStorage::begin();
+  // Now that SD is ready, record the attach event once
+  if (gSerialAttached) {
+    SdStorage::log("Human presence (Serial attached) -> DEBUG mode + IDLE", true);
+  }
 
   SystemManager::begin();        // initializes Speaker/DFPlayer and Light
 
@@ -51,6 +67,25 @@ void setup() {
 
 void loop() {
   CommandInterface::handleSerial();
+
+  // --- Auto switch to DEBUG when a human attaches Serial via USB (debounced) ---
+  static unsigned long lastSerialCheckMs = 0;
+  if (millis() - lastSerialCheckMs > 100) {
+    lastSerialCheckMs = millis();
+    bool serialNow = (bool)Serial;
+    if (serialNow && !gSerialAttached) {
+      // Serial just attached -> enter debug mode and silence outputs
+      DEBUG_MODE = true;
+      SystemManager::forceSystemState(SystemManager::IDLE);
+      SdStorage::log("Human presence (Serial attached) -> DEBUG mode + IDLE", true);
+      Serial.println("[Auto] Serial attached: entering DEBUG mode and forcing IDLE for safety.");
+      gSerialAttached = true;
+    } else if (!serialNow && gSerialAttached) {
+      // Serial just detached -> note and continue in current mode
+      SdStorage::log("Serial detached", true);
+      gSerialAttached = false;
+    }
+  }
 
   // Always service low-level controllers so manual commands like next/prev work outside the active window
   Speaker::updateSpeakerState();
