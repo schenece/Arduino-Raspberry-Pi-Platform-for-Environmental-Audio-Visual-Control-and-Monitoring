@@ -12,6 +12,11 @@ RtcScheduler::ActiveWindow window;
 // Tracks whether a USB serial connection is currently attached
 static bool gSerialAttached = false;
 
+// --- Software Watchdog (production only) ---
+static const unsigned long SOFT_WATCHDOG_MS = 30000UL;      // 30s without progress => recover
+static const unsigned long RECOVERY_COOLDOWN_MS = 15000UL;  // avoid rapid re-triggers
+static unsigned long lastRecoveryMs = 0;
+
 void setup() {
   Serial.begin(115200);
   randomSeed(analogRead(A0));
@@ -26,17 +31,10 @@ void setup() {
   // Safety: if Serial is already attached at boot, immediately enter DEBUG and silence outputs
   if (gSerialAttached) {
     DEBUG_MODE = true;
-    SystemManager::forceSystemState(SystemManager::IDLE);
+    SystemManager::forceSystemState(SystemManager::IDLE);   // silence immediately
+    SystemManager::releaseOverride();                       // do not latch override in DEBUG
     Serial.println("[Auto] Serial attached: entering DEBUG mode and forcing IDLE for safety.");
   }
-
-  // Print current debug flags
-  Serial.println("[Debug Flags]");
-  Serial.print("  DEBUG_MODE: "); Serial.println(DEBUG_MODE ? "ON" : "OFF");
-  Serial.print("  DEBUG_MODE_SYSTEM: "); Serial.println(DEBUG_MODE_SYSTEM ? "ON" : "OFF");
-  Serial.print("  DEBUG_MODE_SPEAKER: "); Serial.println(DEBUG_MODE_SPEAKER ? "ON" : "OFF");
-  Serial.print("  DEBUG_MODE_LIGHT: "); Serial.println(DEBUG_MODE_LIGHT ? "ON" : "OFF");
-  Serial.print("  DEBUG_MODE_RTC: "); Serial.println(DEBUG_MODE_RTC ? "ON" : "OFF");
 
   RtcScheduler::begin();         // initialize RTC
 
@@ -62,6 +60,24 @@ void setup() {
   Serial.print("[RTC] isActiveWindow(now)? ");
   Serial.println(active ? "YES" : "NO");
 
+    // Print current debug flags
+  Serial.println("[Debug Flags]");
+  Serial.print("  DEBUG_MODE: "); Serial.println(DEBUG_MODE ? "ON" : "OFF");
+  Serial.print("  DEBUG_MODE_SYSTEM: "); Serial.println(DEBUG_MODE_SYSTEM ? "ON" : "OFF");
+  Serial.print("  DEBUG_MODE_SPEAKER: "); Serial.println(DEBUG_MODE_SPEAKER ? "ON" : "OFF");
+  Serial.print("  DEBUG_MODE_LIGHT: "); Serial.println(DEBUG_MODE_LIGHT ? "ON" : "OFF");
+  Serial.print("  DEBUG_MODE_RTC: "); Serial.println(DEBUG_MODE_RTC ? "ON" : "OFF");
+
+  // One-time observer banner for production + Serial attached
+  Serial.print("[State] sys=");
+  Serial.print(SystemManager::stateToString(SystemManager::currentState));
+  Serial.print(" spk=");
+  Serial.print(Speaker::speakerStateToString(Speaker::currentState));
+  Serial.print(" light=");
+  Serial.print(Light::lightStateToString(Light::currentState));
+  Serial.print(" active=");
+  Serial.println(active ? "Y" : "N");
+
   CommandInterface::begin();
 }
 
@@ -76,7 +92,8 @@ void loop() {
     if (serialNow && !gSerialAttached) {
       // Serial just attached -> enter debug mode and silence outputs
       DEBUG_MODE = true;
-      SystemManager::forceSystemState(SystemManager::IDLE);
+      SystemManager::forceSystemState(SystemManager::IDLE);   // silence immediately
+      SystemManager::releaseOverride();                       // avoid latching IDLE override
       SdStorage::log("Human presence (Serial attached) -> DEBUG mode + IDLE", true);
       Serial.println("[Auto] Serial attached: entering DEBUG mode and forcing IDLE for safety.");
       gSerialAttached = true;
@@ -91,39 +108,48 @@ void loop() {
   Speaker::updateSpeakerState();
   Light::updateLightState();
 
-  DateTime now = RtcScheduler::rtc.now();
-  RtcScheduler::ActiveWindow window = RtcScheduler::getActiveWindow(now);
+  // --- Mode-aware activity signal + production RTC edge handling ---
+  // We only consult the RTC in production. In debug, RTC is ignored and
+  // the system runs solely when a manual override is enabled.
+  static bool lastActive = false;     // persists across loop iterations (production only)
+  bool rtcActive = false;             // valid only when !DEBUG_MODE
 
-  // --- RTC active window edge detection (mirrors Pi pulse behavior) ---
-  bool active = RtcScheduler::isActiveWindow(window, now);
-  static bool lastActive = false;  // persists across loop iterations
-
-  // In production, kick the SystemManager when the window edge changes
   if (!DEBUG_MODE) {
-    if (active && !lastActive) {
-      // Rising edge: entering active window → start a cycle
+    DateTime now = RtcScheduler::rtc.now();
+    RtcScheduler::ActiveWindow aw = RtcScheduler::getActiveWindow(now);
+    rtcActive = RtcScheduler::isActiveWindow(aw, now);
+
+    // Edge detection (mirrors Pi pulse behavior)
+    if (rtcActive && !lastActive) {
       SystemManager::forceSystemState(SystemManager::PRESYNC);
       SdStorage::log("System -> ACTIVE", true);
-    } else if (!active && lastActive) {
-      // Falling edge: leaving active window → ensure we go idle
+      Serial.println("[RTC] Rising edge -> ACTIVE (PRESYNC)");
+    } else if (!rtcActive && lastActive) {
       SystemManager::forceSystemState(SystemManager::IDLE);
       SdStorage::log("System -> IDLE", true);
+      Serial.println("[RTC] Falling edge -> IDLE");
     }
-  }
-  lastActive = active;
-
-  // --- Should the system run? (original gating logic) ---
-  bool shouldRun = false;
-  if (DEBUG_MODE) {
-    // In debug mode, ignore RTC; only run when manually overridden.
-    shouldRun = SystemManager::manualOverrideEnabled;
-  } else {
-    // In production, run during active window or when manually overridden.
-    shouldRun = SystemManager::manualOverrideEnabled || active;
+    lastActive = rtcActive;
   }
 
-  if (shouldRun) {
+  // Single source of truth for whether the FSM should advance this loop.
+  // - In debug: only when manual override is enabled.
+  // - In production: when RTC says active, or a manual override is enabled.
+  bool runSignal = SystemManager::manualOverrideEnabled || (!DEBUG_MODE && rtcActive);
+  if (runSignal) {
     SystemManager::updateSystemState();
+  }
+
+  // --- Software watchdog: production + active window only ---
+  if (!DEBUG_MODE && rtcActive) {
+    unsigned long nowMs = millis();
+    if ((nowMs - SystemManager::lastProgressMs) > SOFT_WATCHDOG_MS &&
+        (nowMs - lastRecoveryMs) > RECOVERY_COOLDOWN_MS) {
+      SdStorage::log("Watchdog: no progress; forcing PRESYNC", true);
+      Serial.println("[Watchdog] No progress -> forcing PRESYNC");
+      SystemManager::forceSystemState(SystemManager::PRESYNC);
+      lastRecoveryMs = nowMs;
+    }
   }
 
   delay(10);

@@ -4,16 +4,21 @@
 #include "common_utils.h"
 #include "LightController.h"
 
-#define SIMULATE_FADE
+// #define SIMULATE_FADE
 
 // === Control Parameters ===
 namespace Light {
-    unsigned int brightnessStepUs = 0;
-    unsigned int cyclesPerStep = 0;
-    unsigned int delayForBrightestUs = 1400;
-    unsigned int delayForDarkestUs = 7800;
+
+    constexpr unsigned int delayForBrightestUs = 1400;
+    constexpr unsigned int delayForDarkestUs = 7800;
+
+    // Default constants (single source of truth)
+    constexpr unsigned int ZC_COOLDOWN_DEFAULT = 2;
 
 // === Internal State ===
+
+    unsigned int brightnessStepUs = 0;
+    unsigned int cyclesPerStep = 0;
 
     static unsigned int cycleCounter = 0;
     unsigned long fakeFadeStart = 0;
@@ -21,7 +26,7 @@ namespace Light {
     LightState currentState = IDLE;
     LightState prevState = IDLE;
 
-    unsigned int zcCooldownCycles = 2;
+    unsigned int zcCooldownCycles = ZC_COOLDOWN_DEFAULT;
     unsigned int delayTimeUs = delayForDarkestUs;
 
     int fadeStep = 0;
@@ -29,7 +34,6 @@ namespace Light {
     unsigned int fadeEnd = delayForBrightestUs;
 
     bool triggerPending = false;
-    unsigned long lastZC = 0;
 
     bool isFadeIn = false;
     bool isFadeOut = false;
@@ -40,8 +44,8 @@ namespace Light {
         if (current != next) {
             prev = current;
             current = next;
-            Serial.print("[Light] Entering state: ");
-            Serial.println(lightStateToString(next));
+            lightPrint("[Light] -> ");
+            lightPrintln(lightStateToString(next));
         }
     }
 
@@ -63,7 +67,6 @@ namespace Light {
 
     void onZeroCross() {
         triggerPending = true;
-        lastZC = micros();
     }
 
     void init() {
@@ -150,6 +153,21 @@ namespace Light {
         if (currentState == PAUSED) {
             enterState(currentState, prevState, prevState);
         }
+    }
+
+    void resetState() {
+        // Clear internal counters/flags so we return to a clean baseline
+        triggerPending   = false;
+        zcCooldownCycles = ZC_COOLDOWN_DEFAULT;
+        cycleCounter     = 0;
+        delayTimeUs      = delayForDarkestUs;
+        fakeFadeStart    = 0;
+        isFadeIn         = false;
+        isFadeOut        = false;
+        // Ensure TRIAC output is low
+        digitalWrite(DIMMER_PSM_PIN, LOW);
+        // Enter true IDLE
+        enterState(currentState, prevState, IDLE);
     }
 
     LightState updateLightState() {

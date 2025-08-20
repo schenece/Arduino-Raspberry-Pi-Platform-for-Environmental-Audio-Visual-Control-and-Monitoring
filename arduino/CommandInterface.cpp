@@ -29,6 +29,15 @@ bool promptPersistToSD() {
 namespace {
   String inputBuffer;
 
+  // Helper: check if a string is a non-empty unsigned integer (all digits)
+  bool isUnsignedNumber(const String& s) {
+    if (s.length() == 0) return false;
+    for (unsigned int i = 0; i < s.length(); ++i) {
+      if (!isDigit(s.charAt(i))) return false;
+    }
+    return true;
+  }
+
   void printHelp() {
     Serial.println(F("=== Available Commands ==="));
     Serial.println(F("force_active         -> Force system ON (debug mode only)"));
@@ -105,10 +114,14 @@ void CommandInterface::handleSerial() {
       if (inputBuffer.length() == 0) return;
 
       // Core command handling
+
+      // NOTE: We intentionally use a single 'else if' chain here because commands are mutually exclusive.
+      // Using plain 'if' statements would risk multiple matches for a single input, and costs extra work.
       if (inputBuffer == "help") {
         printHelp();
       }
 
+      // ===== Manual Override (Debug-only) =====
       else if (inputBuffer == "force_active") {
         SystemManager::forceSystemState(SystemManager::PRESYNC);
         logStateChange("Manual override: ACTIVE");
@@ -121,6 +134,9 @@ void CommandInterface::handleSerial() {
         SystemManager::releaseOverride();
         logStateChange("Manual override released");
       }
+
+
+      // ===== Schedule =====
       else if (inputBuffer.startsWith("set_start ")) {
         int h, m;
         sscanf(inputBuffer.c_str(), "set_start %d:%d", &h, &m);
@@ -141,6 +157,9 @@ void CommandInterface::handleSerial() {
           SdStorage::saveConfigToSD();
         }
       }
+
+
+      // ===== Config IO =====
       else if (inputBuffer == "show_schedule") {
         showSchedule();
       }
@@ -153,6 +172,9 @@ void CommandInterface::handleSerial() {
       else if (inputBuffer == "clear_config") {
         SdStorage::clearConfig();
       }
+
+
+      // ===== Volume =====
       else if (inputBuffer.startsWith("vol")) {
         // Shorthand: volNN where NN is 0-30
         String vs = inputBuffer.substring(3);
@@ -175,6 +197,9 @@ void CommandInterface::handleSerial() {
         Serial.print("[Speaker] Current volume: ");
         Serial.println(Speaker::getVolume());
       }
+
+
+      // ===== Delay Control =====
       else if (inputBuffer == "delay ?") {
         Serial.print("[Delay] Enabled: ");
         Serial.println(SystemManager::isDelayEnabled() ? "YES" : "NO");
@@ -187,8 +212,22 @@ void CommandInterface::handleSerial() {
         SystemManager::setDelayEnabled(false);
         Serial.println("[Delay] Disabled.");
       }
+
+
+      // ===== Logs =====
+      else if (inputBuffer == "show_log") {
+        SdStorage::dumpLogs();
+      }
+      else if (inputBuffer == "clear_log") {
+        SdStorage::clear();
+        Serial.println("[Log] log.txt cleared.");
+      }
+
+      // ===== Tuning (Debug-only) =====
       else if (inputBuffer.startsWith("tune_track ")) {
         if (!DEBUG_MODE) return;
+        // Ensure SystemManager isn't enforcing IDLE while tuning (controller-only path)
+        SystemManager::releaseOverride();
         int t = inputBuffer.substring(11).toInt();
         if (t >= 1 && t <= TOTAL_TRACKS) {
           Speaker::startPlaybackWithTrack(t, 9999);  // Large count = loop for tuning
@@ -206,18 +245,39 @@ void CommandInterface::handleSerial() {
       }
       else if (inputBuffer.startsWith("b")) {
         if (!DEBUG_MODE) return;
-        int val = inputBuffer.substring(1).toInt();
-        Light::setPattern(val, Light::cyclesPerStep);  // override brightness step
-        Serial.print("[Tune] brightnessStepUs set to "); Serial.println(val);
-        Serial.println("[Tune] Pattern will be used on next FADE start.");
+        String arg = inputBuffer.substring(1); arg.trim();
+        if (!isUnsignedNumber(arg)) {
+          Serial.println("[Tune] Usage: bNNN (numeric)");
+        } else {
+          int val = arg.toInt();
+          Light::setPattern(val, Light::cyclesPerStep);
+          Serial.print("[Tune] brightnessStepUs set to "); Serial.println(val);
+          Serial.println("[Tune] Pattern will be used on next FADE start.");
+        }
       }
       else if (inputBuffer.startsWith("c")) {
         if (!DEBUG_MODE) return;
-        int val = inputBuffer.substring(1).toInt();
-        Light::setPattern(Light::brightnessStepUs, val);  // override cycles per step
-        Serial.print("[Tune] cyclesPerStep set to "); Serial.println(val);
-        Serial.println("[Tune] Pattern will be used on next FADE start.");
+        String arg = inputBuffer.substring(1); arg.trim();
+        if (!isUnsignedNumber(arg)) {
+          Serial.println("[Tune] Usage: cNNN (numeric)");
+        } else {
+          int val = arg.toInt();
+          Light::setPattern(Light::brightnessStepUs, val);
+          Serial.print("[Tune] cyclesPerStep set to "); Serial.println(val);
+          Serial.println("[Tune] Pattern will be used on next FADE start.");
+        }
       }
+      else if (inputBuffer == "tune_stop" || inputBuffer == "stop") {
+        if (!DEBUG_MODE) return;
+        // Stop audio/light and return to a quiet debug "lobby"
+        SystemManager::releaseOverride();  // ensure FSM isn't forcing anything
+        Speaker::resetState();
+        Light::resetState();
+        Serial.println("[Tune] Stopped. Back to DEBUG idle.");
+      }
+
+
+      // ===== Playback Control =====
       else if (inputBuffer == "pause") {
         Serial.println("[CommandInterface] pause command received");
         Speaker::pauseTrack();
@@ -226,20 +286,44 @@ void CommandInterface::handleSerial() {
         Speaker::resumeTrack();
       }
       else if (inputBuffer == "next") {
+        SystemManager::releaseOverride();  // controller-only manual action
         Speaker::selectNextTrack();
         Speaker::startPlayback();
       }
       else if (inputBuffer == "prev") {
         Serial.println("[CommandInterface] prev command received");
+        SystemManager::releaseOverride();  // controller-only manual action
         Speaker::selectPrevTrack();
         Speaker::startPlayback();
       }
-      else if (inputBuffer == "show_log") {
-        SdStorage::dumpLogs();
+
+      // ===== Debug Mode & Flags =====
+      else if (inputBuffer == "debug off") {
+        DEBUG_MODE = false;
+        Serial.println("[Debug] DEBUG_MODE = OFF");
+        // Back to production: clear manual override so RTC gating resumes.
+        SystemManager::releaseOverride();
+        Serial.println("[Debug] RTC gating enabled. Manual override released.");
+        // Immediately realign to the current RTC window.
+        DateTime now = RtcScheduler::rtc.now();
+        RtcScheduler::ActiveWindow w = RtcScheduler::getActiveWindow(now);
+        if (RtcScheduler::isActiveWindow(w, now)) {
+          SystemManager::forceSystemState(SystemManager::PRESYNC);
+          SdStorage::log("System -> ACTIVE (debug off)", true);
+          Serial.println("[Debug] realign: inside window -> ACTIVE (debug off)");
+        } else {
+          SystemManager::forceSystemState(SystemManager::IDLE);
+          SdStorage::log("System -> IDLE (debug off)", true);
+          Serial.println("[Debug] realign: outside window -> IDLE (debug off)");
+        }
       }
-      else if (inputBuffer == "clear_log") {
-        SdStorage::clear();
-        Serial.println("[Log] log.txt cleared.");
+      else if (inputBuffer == "debug on") {
+        DEBUG_MODE = true;
+        Serial.println("[Debug] DEBUG_MODE = ON");
+        Serial.println("[Debug] RTC gating disabled. Use force_active / force_idle to drive the system.");
+        // Safety: silence outputs immediately when entering debug
+        SystemManager::forceSystemState(SystemManager::IDLE);
+        SystemManager::releaseOverride();  // don't keep a latch that would pause controller-only playback
       }
       else if (inputBuffer.startsWith("debug ")) {
         int val = inputBuffer.substring(6).toInt();
@@ -247,18 +331,24 @@ void CommandInterface::handleSerial() {
         Serial.print("[Debug] DEBUG_MODE = "); Serial.println(DEBUG_MODE);
         if (DEBUG_MODE) {
           Serial.println("[Debug] RTC gating disabled. Use force_active / force_idle to drive the system.");
+          // Safety: silence outputs when entering debug
           SystemManager::forceSystemState(SystemManager::IDLE);
+          SystemManager::releaseOverride();  // allow controller-only commands to run freely
         } else {
           // Back to production: clear manual override so RTC gating resumes.
           SystemManager::releaseOverride();
           Serial.println("[Debug] RTC gating enabled. Manual override released.");
-
-          // If we are currently within the active window, kick the system on immediately.
+          // Immediately realign to the current RTC window.
           DateTime now = RtcScheduler::rtc.now();
           RtcScheduler::ActiveWindow w = RtcScheduler::getActiveWindow(now);
           if (RtcScheduler::isActiveWindow(w, now)) {
             SystemManager::forceSystemState(SystemManager::PRESYNC);
             SdStorage::log("System -> ACTIVE (debug off)", true);
+            Serial.println("[Debug] realign: inside window -> ACTIVE (debug off)");
+          } else {
+            SystemManager::forceSystemState(SystemManager::IDLE);
+            SdStorage::log("System -> IDLE (debug off)", true);
+            Serial.println("[Debug] realign: outside window -> IDLE (debug off)");
           }
         }
       }

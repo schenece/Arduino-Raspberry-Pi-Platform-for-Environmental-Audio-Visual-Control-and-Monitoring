@@ -21,6 +21,7 @@ namespace Light {
     void startFadeOut();            // Wrapper to enter FADE_OUT state
     void pauseFade();
     void resumeFade();
+    void resetState();            // Hard reset to true IDLE (clears counters/flags)
     
     extern unsigned int brightnessStepUs;
     extern unsigned int cyclesPerStep;

@@ -27,7 +27,7 @@ namespace SdStorage {
   void log(const String& message, bool critical) {
     if (!isTestMode() && !critical) return;
 
-    debugPrintln("[Logger] Opening log file...");
+    // debugPrintln("[Logger] Opening log file...");
 
     logFile = SD.open(LOG_FILENAME, FILE_WRITE);
     if (!logFile) {
@@ -35,8 +35,8 @@ namespace SdStorage {
       return;
     }
 
-    debugPrintln("[Logger] Log file opened successfully.");
-    debugPrintln("[Logger] Querying RTC...");
+    // debugPrintln("[Logger] Log file opened successfully.");
+    // debugPrintln("[Logger] Querying RTC...");
 
     DateTime now = RtcScheduler::rtc.now();  // Use RTC timestamp
     if (!now.isValid()) {
@@ -71,10 +71,15 @@ namespace SdStorage {
       debugPrintln("[SD] No config.txt found.");
       return;
     }
+    int last = -1;
     while (f.available()) {
-      Serial.write(f.read());
+      last = f.read();
+      Serial.write((uint8_t)last);
     }
-    if (Serial.peek() != '\n') Serial.println();
+    // If file didn't end with newline, add a single newline for a clean prompt
+    if (last != '\n' && last != '\r') {
+      Serial.println();
+    }
     f.close();
   }
 

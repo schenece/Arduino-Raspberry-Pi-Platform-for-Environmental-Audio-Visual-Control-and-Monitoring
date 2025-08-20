@@ -137,7 +137,7 @@ namespace TestUI {
 
                 if (userConfirmed && !syncStarted) {
                     Light::startFadeIn();
-                    Speaker::startPlaybackWithTrack(trackNumber, 4);
+                    Speaker::startPlaybackWithTrack(trackNumber, 60);
                     syncStarted = true;
                 }
 

@@ -7,7 +7,7 @@ constexpr int DFPLAYER_RX = 0;
 constexpr int DFPLAYER_TX = 1;
 constexpr int DFPLAYER_BUSY_PIN = 8;
 constexpr int DFPLAYER_SERIAL_BAUD = 9600;
-constexpr int DEFAULT_VOLUME = 12;
+constexpr int DEFAULT_VOLUME = 18;
 constexpr int TOTAL_TRACKS = 25;
 
 namespace Speaker {
@@ -25,6 +25,8 @@ namespace Speaker {
     extern int completedPlayCount;
     extern DFRobotDFPlayerMini player;
     extern SpeakerState currentState;
+
+    void setDelayEnabled(bool enabled);
 
     bool init(Stream& serial);
     void enterState(SpeakerState newState); 

@@ -4,6 +4,8 @@
 #include "SpeakerController.h"
 #include "common_utils.h"
 #include "DelayPattern.h"
+#include "LightController.h"
+#include "SystemManager.h"
 
 namespace Speaker {
 
@@ -46,7 +48,7 @@ namespace Speaker {
     if (current != next) {
         prev = current;
         current = next;
-        speakerPrint("[Speaker] Entering state: ");
+        speakerPrint("[Speaker] -> ");
         speakerPrintln(speakerStateToString(next));
     }
   }
@@ -101,8 +103,12 @@ namespace Speaker {
   // BAD: Directly calling playTrack() from controller logic
   bool playTrack() {
     player.play(currentTrack);
-    Serial.print("[Speaker] Playing track ");
-    Serial.println(currentTrack);
+    speakerPrint("[Speaker] Playing track ");
+    speakerPrintln(currentTrack);
+    // When tuning (DEBUG mode), restart light pattern on each track start
+    if (DEBUG_MODE) {
+      Light::startFadeIn();
+    }
     return true;
   }
 
@@ -129,7 +135,7 @@ namespace Speaker {
       player.pause();
       enterState(currentState, prevState, PAUSED);
     } else {
-      debugPrintln("[Speaker] Cannot pause — not playing.");
+      speakerPrintln("[Speaker] Cannot pause — not playing.");
     }
   }
 
@@ -138,7 +144,7 @@ namespace Speaker {
       player.start();
       enterState(currentState, prevState, PLAYING);
     } else {
-      debugPrintln("[Speaker] Cannot resume — not paused.");
+      speakerPrintln("[Speaker] Cannot resume — not paused.");
     }
   }
 
@@ -171,6 +177,7 @@ namespace Speaker {
               // Serial.println("[Debug] Playback confirmed — isPlaying() = true");
               playbackStartMillis = millis();
               playbackStarted = true;  // Detect that playback has begun
+              SystemManager::noteProgress();  // heartbeat: confirmed start
           } else {
               // Reset timer if not playing yet
               playbackStartMillis = millis();
@@ -182,8 +189,10 @@ namespace Speaker {
         if (isPlaying()) {
           static unsigned long lastStillMsg = 0;
           unsigned long now = millis();
-          if (now - lastStillMsg > 250) {  // Throttle messages to once per second
-              speakerPrintln("[Speaker] Still playing...");
+          if (now - lastStillMsg > 1000) {  // Throttle ~1s
+              speakerPrint("[Speaker] Still playing (track ");
+              speakerPrint(currentTrack);
+              speakerPrintln(")");
               lastStillMsg = now;
           }
           return currentState;
@@ -196,6 +205,7 @@ namespace Speaker {
 
         // Playback finished
         speakerPrintln("[Speaker] Playback finished.");
+        SystemManager::noteProgress();  // heartbeat: one play completed
         completedPlayCount++;
 
         if (completedPlayCount >= targetPlayCount) {

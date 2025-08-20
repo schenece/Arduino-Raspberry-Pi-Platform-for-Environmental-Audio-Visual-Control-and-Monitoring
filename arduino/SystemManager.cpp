@@ -17,6 +17,7 @@ namespace SystemManager {
     if (current != next) {
         prev = current;
         current = next;
+        lastProgressMs = millis();
         Serial.print("[System] Entering state: ");
         Serial.println(stateToString(next));
     }
@@ -42,8 +43,11 @@ namespace SystemManager {
 
   unsigned long delayStart = 0;
   unsigned long currentDelay = 0;
+  int currentDelayIdx = -1; // remembers which DELAYS[] index was selected (for visibility)
+  unsigned long lastProgressMs = 0;   // SW watchdog heartbeat (millis)
 
   bool manualOverrideEnabled = false;
+  static bool hasOverrideTakenEffect = false;
   SystemState overrideState = IDLE; 
 
   static bool gDelayEnabled = true; // default ON for production
@@ -52,18 +56,20 @@ namespace SystemManager {
 
   void forceSystemState(SystemState state) {
     manualOverrideEnabled = true;
+    hasOverrideTakenEffect = false;
     systemPrint("[System] Manual override enabled.");
     overrideState = state;
 
     if (state == IDLE) {
-      // Stop peripherals right away so 'force_idle' feels instant.
-      Speaker::pauseTrack();
-      Light::pauseFade();
+      // Stop peripherals right away and return controllers to true IDLE.
+      Speaker::resetState();
+      Light::resetState();
     }
   }
 
   void releaseOverride() {
     manualOverrideEnabled = false;
+    hasOverrideTakenEffect = false;
     systemPrint("[System] Manual override released.");
   }
 
@@ -72,12 +78,15 @@ namespace SystemManager {
     Speaker::init(Serial1);
   }
 
+  void noteProgress() {
+    lastProgressMs = millis();
+  }
+
   void updateSystemState() {
     // Always update low-level FSMs
     Speaker::updateSpeakerState();
     Light::updateLightState();
 
-    static bool hasOverrideTakenEffect = false;
     static bool syncInitialized = false;
 
     if (manualOverrideEnabled) {
@@ -108,9 +117,8 @@ namespace SystemManager {
     switch (currentState) {
 
       case IDLE: {
-        Speaker::pauseTrack();
-        Light::pauseFade();
-        systemPrint("System's IDLE");
+        Speaker::resetState();
+        Light::resetState();
         break;
       }
 
@@ -126,6 +134,14 @@ namespace SystemManager {
         systemPrint(" µs, cycles: ");
         systemPrintln(pattern.cyclesPerStep);
         Light::setPattern(pattern.brightnessStepUs, pattern.cyclesPerStep);
+
+        // Production observer: show chosen track/pattern once per cycle (when Serial attached)
+        if (Serial && !DEBUG_MODE) {
+          Serial.print("[Cycle] Selected: track=");
+          Serial.print(nextTrack);
+          Serial.print(" pattern=");
+          Serial.println(nextTrack);
+        }
 
         enterState(currentState, prevState, SYNC);
         break;
@@ -155,7 +171,16 @@ namespace SystemManager {
       }
 
       case PREDELAY: {
-        currentDelay = DELAYS[getRandom(0, TOTAL_DELAYS - 1)];
+        currentDelayIdx = getRandom(0, TOTAL_DELAYS - 1);
+        currentDelay = DELAYS[currentDelayIdx];
+        // Production observer: announce randomized delay choice (when Serial attached)
+        if (Serial && !DEBUG_MODE) {
+          Serial.print("[Delay] Selected: idx=");
+          Serial.print(currentDelayIdx);
+          Serial.print(" (");
+          Serial.print(currentDelay);
+          Serial.println(" ms)");
+        }
         systemPrint("[Delay] Waiting ");
         systemPrint(currentDelay);
         systemPrintln(" ms...");

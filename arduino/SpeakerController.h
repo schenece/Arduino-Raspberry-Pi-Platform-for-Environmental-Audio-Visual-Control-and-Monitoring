@@ -22,6 +22,7 @@ namespace Speaker {
     extern SpeakerState prevState;
 
     bool init(Stream& serial);
+    void resetState();
 
     int setTrack(int trackNumber);
     void setTargetPlayCount(int count);

@@ -2,7 +2,7 @@
 
 namespace Speaker {
 
-  bool delayEnabled = true;  // ← Set to false during manual tuning
+  bool delayEnabled = false;  // ← Set to false during manual tuning
   void setDelayEnabled(bool enabled) {
       delayEnabled = enabled;
   }
@@ -29,11 +29,14 @@ namespace Speaker {
 
   bool playbackStarted = false;
 
+  unsigned long playbackStartMillis = 0;
+  const unsigned long MIN_PLAY_DURATION_MS = 1000; 
+
   bool init(Stream& serial) {  
     pinMode(DFPLAYER_BUSY_PIN, INPUT); 
     delay(200);                                   
     
-    if (!player.begin(serial, true, true)) {
+    if (!player.begin(serial, true, false)) {
         Serial.println("[Error] DFPlayer initialization failed.");
         return false;
     }
@@ -93,6 +96,7 @@ namespace Speaker {
   void startPlayback() {
     playTrack();
     playbackStarted = false;
+    playbackStartMillis = millis();
     enterState(PLAYING);
   }
 
@@ -137,9 +141,14 @@ namespace Speaker {
       
       case PLAYING: {
         // Wait until playback has truly started
-        if (!playbackStarted) {        
+        if (!playbackStarted) {      
           if (isPlaying()) {
+              // Serial.println("[Debug] Playback confirmed — isPlaying() = true");
+              playbackStartMillis = millis();
               playbackStarted = true;  // Detect that playback has begun
+          } else {
+              // Reset timer if not playing yet
+              playbackStartMillis = millis();
           }
           return currentState;
         }         
@@ -147,6 +156,11 @@ namespace Speaker {
         // Still playing — do nothing
         if (isPlaying()) {
             return currentState;
+        }
+
+        // Debounce: has it played long enough to be considered done?
+        if (millis() - playbackStartMillis < MIN_PLAY_DURATION_MS) {
+          return currentState;  // 👈 Ignore premature false "IDLE"
         }
 
         // Playback finished
@@ -230,6 +244,8 @@ namespace Speaker {
   // not necessarily repeats of the same track.
   void playbackShuffle(int playCount) {
     int next = getRandom(1, TOTAL_TRACKS, currentTrack);
+    Serial.print("[Speaker] Selected new track: ");
+    Serial.println(next);
     startPlaybackWithTrack(next, playCount);
   }
 

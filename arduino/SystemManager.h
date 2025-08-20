@@ -24,5 +24,13 @@ namespace SystemManager {
   void releaseOverride();
 
   extern bool manualOverrideEnabled;
+  extern SystemState currentState;
+
+  // --- Software watchdog heartbeat ---
+  // Updated on every top-level state transition and key controller milestones.
+  extern unsigned long lastProgressMs;
+  // Controllers can call this to mark forward progress.
+  void noteProgress();
+
   const char* stateToString(SystemState state);
 }

@@ -42,7 +42,7 @@ const LightPattern lightPatterns[] = {
   { 120, 9 },  // 0010
   {  90, 7 },  // 0011
   { 117,10 },  // 0012
-  {   0, 0 },  // ---- (13 is missing)
+  {   0, 0 },  // UPDATE THIS
   {  87, 8 },  // 0014
   {  55, 4 },  // 0015
   {  80, 3 },  // 0016
@@ -53,7 +53,8 @@ const LightPattern lightPatterns[] = {
   {  55, 5 },  // 0021
   { 118, 9 },  // 0022
   {  29, 2 },  // 0023
-  {  88, 3 }   // 0024
+  {  88, 3 },  // 0024
+  {  92, 6 }   // UPDATE THIS
 };
 
 // Total number of entries for boundary check

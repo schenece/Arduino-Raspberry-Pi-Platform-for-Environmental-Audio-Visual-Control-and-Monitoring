@@ -1,5 +1,7 @@
 #include "LightManager.h"
 
+// #define SIMULATE_FADE
+
 // === Hardware Pins ===
 constexpr uint8_t ZC_PIN = 2;
 constexpr uint8_t PSM_PIN = 3;
@@ -12,6 +14,9 @@ unsigned int delayForDarkestUs = 7800;
 
 // === Internal State ===
 namespace Light {
+
+    static unsigned long fakeFadeStart = millis();
+
     LightState currentState = IDLE;
     LightState prevState = IDLE;
 
@@ -89,6 +94,7 @@ namespace Light {
     void startFadeIn() {
         configureFade(true);                 // sets fadeStep, fadeStart, fadeEnd
         delayTimeUs = fadeStart;            // initial value
+        fakeFadeStart = millis();  // ← Set here, only once per fade-in
         enterState(FADE_IN);
     }
 
@@ -125,20 +131,35 @@ namespace Light {
 
         switch (currentState) {
             case FADE_IN:
+                #ifdef SIMULATE_FADE
+                if (millis() - fakeFadeStart > 4500) { // simulate 6s fade
+                    enterState(FADE_OUT);
+                }
+                #else
                 stepFade();
                 if (delayTimeUs <= delayForBrightestUs) {
                     delayTimeUs = delayForBrightestUs;
                     configureFade(false);
+                    Serial.println("[Light] Fade-in ended");
                     enterState(FADE_OUT);
                 }
+                #endif 
                 break;
 
             case FADE_OUT:
+                #ifdef SIMULATE_FADE
+                static unsigned long fadeOutStart = millis();
+                if (millis() - fadeOutStart > 4500) { // Simulate 6s fade-out
+                    enterState(IDLE);
+                }
+                #else
                 stepFade();
                 if (delayTimeUs >= delayForDarkestUs) {
                     delayTimeUs = delayForDarkestUs;
+                    Serial.println("[Light] Fade-out ended");
                     enterState(IDLE);
                 }
+                #endif
                 break;
 
             case PAUSED:
