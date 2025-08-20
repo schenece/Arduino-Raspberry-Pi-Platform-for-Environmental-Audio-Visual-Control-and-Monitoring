@@ -1,22 +1,36 @@
-#ifndef SYSTEM_MANAGER_H
-#define SYSTEM_MANAGER_H
-
-#include <Arduino.h>
-#include <RTClib.h>
+#pragma once
+#include "RtcScheduler.h"
+#include "LightController.h"      
 #include "SpeakerController.h"
 
-enum class SystemState { IDLE, ACTIVE };
-
 namespace SystemManager {
-  void begin();        // Pass pointer to external RTC instance
-  void loop();                           // Called in main loop to update state
-  void setState(SystemState newState);   // Force a state transition
-  SystemState getState();
-  void printStatus();                    // Optional debug output
+  enum SystemState {
+    IDLE,
+    PRESYNC,
+    SYNC,
+    EXITSYNC,
+    PREDELAY,
+    DELAY,
+    EXITDELAY
+  };
 
-  void suppressRTCFor(unsigned long durationMs); 
+  void begin();
+  void updateSystemState();
 
-  void heartbeat(); 
+  bool isDelayEnabled();
+  void setDelayEnabled(bool enabled);
+  
+  void forceSystemState(SystemState state);
+  void releaseOverride();
+
+  extern bool manualOverrideEnabled;
+  extern SystemState currentState;
+
+  // --- Software watchdog heartbeat ---
+  // Updated on every top-level state transition and key controller milestones.
+  extern unsigned long lastProgressMs;
+  // Controllers can call this to mark forward progress.
+  void noteProgress();
+
+  const char* stateToString(SystemState state);
 }
-
-#endif

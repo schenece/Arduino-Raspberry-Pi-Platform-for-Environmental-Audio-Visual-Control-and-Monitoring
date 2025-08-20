@@ -18,17 +18,17 @@ if [[ "$OSTYPE" == "linux-gnu"* ]]; then
     echo "[🐧] Raspberry Pi detected — applying dev overrides"
     
     # Session Start Time
-    START_HOUR=16
-    START_MINUTE=03
+    START_HOUR=1
+    START_MINUTE=30
 
     # Total Session Duration
-    DURATION_HOUR=0
-    DURATION_MINUTE=10
+    DURATION_HOUR=1
+    DURATION_MINUTE=30
     DURATION_SECOND=0
 
     # Per-Chunk File Duration
-    FILE_DURATION_HOUR=0
-    FILE_DURATION_MINUTE=2
+    FILE_DURATION_HOUR=30
+    FILE_DURATION_MINUTE=0
     FILE_DURATION_SECOND=0
 
     # Camera Settings

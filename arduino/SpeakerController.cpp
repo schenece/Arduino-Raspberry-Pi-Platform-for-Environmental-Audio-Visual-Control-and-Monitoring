@@ -1,145 +1,268 @@
-#include <Arduino.h>
+#define speakerPrint(x)   if (DEBUG_MODE && DEBUG_MODE_SPEAKER) debugPrint(x)
+#define speakerPrintln(x) if (DEBUG_MODE && DEBUG_MODE_SPEAKER) debugPrintln(x)
+
 #include "SpeakerController.h"
-#include "Config.h"
-#include "debug_utils.h"
-#include <DFRobotDFPlayerMini.h>
+#include "common_utils.h"
+#include "DelayPattern.h"
+#include "LightController.h"
+#include "SystemManager.h"
 
-namespace {
+namespace Speaker {
+
+  int currentVolume = DEFAULT_VOLUME;
+
+  void setVolume(int vol) {
+    currentVolume = constrain(vol, 0, 30);
+    player.volume(currentVolume);
+    speakerPrint("[Speaker] Volume set to ");
+    speakerPrintln(currentVolume);
+  }
+
+  int getVolume() {
+    return currentVolume;
+  }
+
+  static bool gDelayEnabled = true;  // default ON for production
+  bool isDelayEnabled() { return gDelayEnabled; }
+  void setDelayEnabled(bool enabled) { gDelayEnabled = enabled; }
+
+  unsigned long waitStartTime = 0;
+  unsigned long waitDurationMillis = 0;
+  int lastDelayIndex = -1;
+
+  int currentTrack = 1;
+  int targetPlayCount = 1;
+  int completedPlayCount = 0;
+
   DFRobotDFPlayerMini player;
-  HardwareSerial& mp3Serial = Serial1;
-
-  SpeakerState state = SpeakerState::STOPPED;
-  unsigned long lastCheck = 0;
-
-  int lastPlayedTrack = -1;  // ✅ NEW: stores the last played track number
-}
-
-void SpeakerController::begin() {
-  delay(100);  // 🌟 Allow power to stabilize (amp, DFPlayer)
-
-  mp3Serial.begin(DFPLAYER_SERIAL_BAUD);
-  delay(100);  // 🌟 Give UART time to stabilize
-
-  pinMode(DFPLAYER_BUSY_PIN, INPUT);  // ✅ Ensure Busy Pin is input
-
-  bool initialized = false;
-  for (int attempt = 1; attempt <= 2; ++attempt) {
-    if (player.begin(mp3Serial, true, false)) {
-      initialized = true;
-      break;
-    }
-    Serial.print(F("[Speaker] Init failed. Attempt "));
-    Serial.print(attempt);
-    Serial.println(F("/2. Retrying in 2 sec..."));
-    delay(2000);
-  }
-
-  if (!initialized) {
-    Serial.println(F("[Speaker] DFPlayer still not responding. Continuing system..."));
-    state = SpeakerState::STOPPED;
-    return;
-  }
-
-  player.volume(DEFAULT_VOLUME);
-  Serial.print(F("[Speaker] DFPlayer initialized. Volume: "));
-  Serial.println(DEFAULT_VOLUME);
-
-  state = SpeakerState::STOPPED;
-}
-
-void SpeakerController::start() {
-  int total = -1;
-
-  // Retry reading total files up to 3 times
-  for (int i = 0; i < 3; ++i) {
-    total = player.readFileCounts();
-    if (total > 0) break;
-    delay(500);  // Wait before retry
-  }
-
-  if (total <= 0) {
-    debugPrintln("[Speaker] No valid audio files found on SD card.");
-    return;
-  }
-
-  int track = random(1, total + 1);
-  lastPlayedTrack = track;  // ✅ Track for light sync
   
-  player.play(track);
-  state = SpeakerState::PLAYING;
+  SpeakerState currentState = IDLE;
+  SpeakerState prevState = IDLE;
 
-  if (DEBUG_MODE_SPEAKER) {
-    debugPrint("[Speaker] Playing track ");
-    debugPrintln(track);
-  }
-}
+  bool playbackStarted = false;
 
-void SpeakerController::stop() {
-  player.stop();
-  state = SpeakerState::STOPPED;
-  debugPrintln("[Speaker] Stopped playback.");
-}
+  unsigned long playbackStartMillis = 0;
+  const unsigned long MIN_PLAY_DURATION_MS = 1000; 
 
-void SpeakerController::pause() {
-  if (state == SpeakerState::PLAYING) {
-    player.pause();
-    state = SpeakerState::PAUSED;
-    debugPrintln("[Speaker] Paused.");
-  }
-}
-
-void SpeakerController::resume() {
-  if (state == SpeakerState::PAUSED) {
-    player.start();
-    state = SpeakerState::PLAYING;
-    debugPrintln("[Speaker] Resumed.");
-  }
-}
-
-void SpeakerController::next() {
-  player.next();
-  state = SpeakerState::PLAYING;
-  debugPrintln("[Speaker] Next track.");
-}
-
-void SpeakerController::prev() {
-  player.previous();
-  state = SpeakerState::PLAYING;
-  debugPrintln("[Speaker] Previous track.");
-}
-
-void SpeakerController::setVolume(int vol) {
-  player.volume(vol);
-  debugPrint("[Speaker] Volume set to ");
-  debugPrintln(vol);
-}
-
-void SpeakerController::loop() {
-  if (state != SpeakerState::PLAYING) return;
-
-  if (millis() - lastCheck > 1000) {
-    lastCheck = millis();
-
-    if (digitalRead(DFPLAYER_BUSY_PIN) == HIGH) {
-      debugPrintln("[Speaker] Track ended. Playing next...");
-      start();
+  void enterState(SpeakerState& current, SpeakerState& prev, SpeakerState next) {
+    if (current != next) {
+        prev = current;
+        current = next;
+        speakerPrint("[Speaker] -> ");
+        speakerPrintln(speakerStateToString(next));
     }
   }
-}
 
-SpeakerState SpeakerController::getState() {
-  return state;
-}
+  bool init(Stream& serial) { 
+    Serial1.begin(9600);
+    pinMode(DFPLAYER_BUSY_PIN, INPUT_PULLUP); 
+    delay(200);                                   
+    
+    if (!player.begin(serial, true, false)) {
+        Serial.println("[Speaker] DFPlayer initialization failed.");
+        Serial.print("Error type: "); Serial.println(player.readType());
+        Serial.print("Error value: "); Serial.println(player.read());
+        return false;
+    }
+    Serial.println("[Speaker] Init complete.");
 
-void SpeakerController::printStatus() {
-  debugPrint("[Speaker] State: ");
-  switch (state) {
-    case SpeakerState::STOPPED: debugPrintln("STOPPED"); break;
-    case SpeakerState::PLAYING: debugPrintln("PLAYING"); break;
-    case SpeakerState::PAUSED:  debugPrintln("PAUSED"); break;
+    player.volume(DEFAULT_VOLUME); 
+    enterState(currentState, prevState, IDLE);
+    
+    return true;
+  }
+
+  const char* speakerStateToString(SpeakerState state) {
+      switch (state) {
+          case IDLE: return "IDLE";
+          case PLAYING: return "PLAYING";
+          case WAITING: return "WAITING";
+          case PAUSED: return "PAUSED";
+          default: return "UNKNOWN";
+      }
+  }
+
+  void resetState() {
+    completedPlayCount = 0;
+    enterState(currentState, prevState, IDLE);
+  }
+
+  int setTrack(int trackNumber) {
+    if (trackNumber < 1 || trackNumber > TOTAL_TRACKS) {
+        return false;
+    }
+    currentTrack = trackNumber;
+    return currentTrack;
+  }
+
+  void setTargetPlayCount(int count) {
+    targetPlayCount = max(count, 1);
+    completedPlayCount = 0;
+  }
+
+  // BAD: Directly calling playTrack() from controller logic
+  bool playTrack() {
+    player.play(currentTrack);
+    speakerPrint("[Speaker] Playing track ");
+    speakerPrintln(currentTrack);
+    // When tuning (DEBUG mode), restart light pattern on each track start
+    if (DEBUG_MODE) {
+      Light::startFadeIn();
+    }
+    return true;
+  }
+
+  // GOOD: Only use startPlayback() externally
+  void startPlayback() {
+    playTrack();
+    playbackStarted = false;
+    playbackStartMillis = millis();
+    enterState(currentState, prevState, PLAYING);
+  }
+
+  void startPlaybackWithTrack(int track, int targetPlayCount) {
+    setTrack(track);
+    setTargetPlayCount(targetPlayCount);
+    startPlayback();
+  }
+
+  bool isPlaying() {
+    return digitalRead(DFPLAYER_BUSY_PIN) == LOW;  // LOW means actively playing
+  }
+
+  void pauseTrack() {
+    if (currentState == PLAYING) {
+      player.pause();
+      enterState(currentState, prevState, PAUSED);
+    } else {
+      speakerPrintln("[Speaker] Cannot pause — not playing.");
+    }
+  }
+
+  void resumeTrack() {
+  if (currentState == PAUSED) {
+      player.start();
+      enterState(currentState, prevState, PLAYING);
+    } else {
+      speakerPrintln("[Speaker] Cannot resume — not paused.");
+    }
+  }
+
+  int selectNextTrack() {
+    currentTrack++;
+    if (currentTrack > TOTAL_TRACKS) currentTrack = 1;
+    return currentTrack;
+  }
+
+  int selectPrevTrack() {
+    currentTrack--;
+    if (currentTrack < 1) currentTrack = TOTAL_TRACKS;
+    return currentTrack;
+  }
+
+  SpeakerState updateSpeakerState() {
+    
+    // if (currentState == prevState) return currentState;
+    
+    switch (currentState) {
+  
+      case IDLE:
+        // No automatic action; waits for controller to explicitly call startPlayback()
+        break;
+      
+      case PLAYING: {
+        // Wait until playback has truly started
+        if (!playbackStarted) {      
+          if (isPlaying()) {
+              // Serial.println("[Debug] Playback confirmed — isPlaying() = true");
+              playbackStartMillis = millis();
+              playbackStarted = true;  // Detect that playback has begun
+              SystemManager::noteProgress();  // heartbeat: confirmed start
+          } else {
+              // Reset timer if not playing yet
+              playbackStartMillis = millis();
+          }
+          return currentState;
+        }         
+
+        // Still playing — do nothing
+        if (isPlaying()) {
+          static unsigned long lastStillMsg = 0;
+          unsigned long now = millis();
+          if (now - lastStillMsg > 1000) {  // Throttle ~1s
+              speakerPrint("[Speaker] Still playing (track ");
+              speakerPrint(currentTrack);
+              speakerPrintln(")");
+              lastStillMsg = now;
+          }
+          return currentState;
+        }
+
+        // Debounce: has it played long enough to be considered done?
+        if (millis() - playbackStartMillis < MIN_PLAY_DURATION_MS) {
+          return currentState;  // Ignore premature false "IDLE"
+        }
+
+        // Playback finished
+        speakerPrintln("[Speaker] Playback finished.");
+        SystemManager::noteProgress();  // heartbeat: one play completed
+        completedPlayCount++;
+
+        if (completedPlayCount >= targetPlayCount) {
+          enterState(currentState, prevState, IDLE);
+        } else {
+          playTrack();
+          playbackStarted = false;
+          enterState(currentState, prevState, PLAYING);
+        }
+        return currentState;
+      } // end PLAYING
+
+      // In C++ switch blocks:
+          // If you don’t return from a case, you must use 'break;' to prevent fall-through into the next case.
+          // But if you already return, control never reaches 'break;' anyway — the function ends right there.
+      
+      case WAITING:
+        if (millis() - waitStartTime < waitDurationMillis) {
+            return currentState;  // Still waiting
+        }
+        if (completedPlayCount >= targetPlayCount) {
+            enterState(currentState, prevState, IDLE);
+        } else {
+            playTrack();
+            playbackStarted = false;
+            enterState(currentState, prevState, PLAYING);
+        }
+        return currentState;
+
+      case PAUSED:
+        // No automatic action; waits for controller to explicitly call pauseTrack()
+        break;
+      default:
+        Serial.println("[Warning] Unknown speaker state.");
+        enterState(currentState, prevState, IDLE);
+        break;
+      }
+
+      return currentState;
+  }
+
+  // Set a total number of playback attempts (or clip plays), 
+  // not necessarily repeats of the same track.
+  void playbackShuffle(int playCount) {
+    int next = getRandom(1, TOTAL_TRACKS, currentTrack);
+    speakerPrint("[Speaker] Selected new track: ");
+    speakerPrintln(next);
+    startPlaybackWithTrack(next, playCount);
+  }
+
+  void playbackSingleLoop(int playCount) {
+    startPlaybackWithTrack(currentTrack, playCount);
+  }
+
+  void playbackSequence(int playCount) {
+    startPlaybackWithTrack(currentTrack, playCount);
+    selectNextTrack(); 
   }
 }
 
-int SpeakerController::getLastTrack() {
-  return lastPlayedTrack;  // ✅ NEW: allows sync logic to query track
-}
