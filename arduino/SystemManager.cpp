@@ -1,172 +1,181 @@
+#define systemPrint(x)   if (DEBUG_MODE && DEBUG_MODE_SYSTEM) debugPrint(x)
+#define systemPrintln(x) if (DEBUG_MODE && DEBUG_MODE_SYSTEM) debugPrintln(x)
+
 #include <Arduino.h>
-#include "SystemManager.h"
+
+#include "LightPattern.h"
+#include "DelayPattern.h"
+
 #include "SpeakerController.h"
-#include "LightController.h"
-#include "RtcScheduler.h"
-#include "debug_utils.h"
-#include "SdFaultLogger.h"  
-#include "FadeTable.h"
-#include "RelayController.h"
+#include "SystemManager.h"
+#include "common_utils.h"
+#include "Config.h"
 
-#include <Adafruit_SleepyDog.h>
+namespace SystemManager {
 
-/*
- * ========================================================================
- *  SystemManager.cpp
- *  ----------------------------------------------------------------------
- *  Orchestrates overall behavior based on system state (IDLE or ACTIVE).
- *
- *  - Starts/stops speaker and light fades based on RTC-defined windows
- *  - Monitors speaker state for automatic replay of audio
- *  - Coordinates per-track visual sync using fade table values
- *
- *  🔧 Track sync logic:
- *    - On ACTIVE state entry or new track start:
- *      → Look up fade parameters from fadeTable
- *      → Call LightController::start(...) with track-specific values
- *
- *  Dependencies:
- *    - RtcScheduler: determines active time windows
- *    - SpeakerController: manages DFPlayer state
- *    - LightController: handles fade sync
- *    - FadeTable: stores manually tuned brightness & timing per track
- * ========================================================================
- */
-
-namespace {
-  SystemState currentState = SystemState::IDLE;
-  unsigned long manualOverrideUntil = 0;
-
-  // 🔧 CHANGED: Speaker-sync tracking
-  int lastSyncedTrack = -1;
-  SpeakerState prevSpeakerState = SpeakerState::STOPPED;
-}
-
-void SystemManager::begin() {
-  bool sdOk = SdFaultLogger::begin();             // ✅ Try to init SD
-  if (sdOk) SdFaultLogger::log("System booted", true);  // ✅ Log boot success
-
-  // RtcScheduler::begin();
-  SpeakerController::begin();
-  LightController::begin();
-  RelayController::begin();
-  setState(SystemState::IDLE);
-}
-
-void SystemManager::loop() {
-  SpeakerController::loop();
-  LightController::update();
-
-  // === Periodic RTC-based state check ===
-  static unsigned long lastCheck = 0;
-  const unsigned long interval = 5000;  // every 5 seconds
-
-  if (millis() > manualOverrideUntil && millis() - lastCheck > interval) {
-    lastCheck = millis();
-
-    DateTime now = RtcScheduler::rtc.now();
-    auto win = RtcScheduler::getActiveWindow(
-      now,
-      ACTIVE_START_HOUR, ACTIVE_START_MINUTE,
-      ACTIVE_DURATION_HOUR, ACTIVE_DURATION_MINUTE
-    );
-
-    if (RtcScheduler::isActiveWindow(win, now)) {
-      setState(SystemState::ACTIVE);
-    } else {
-      setState(SystemState::IDLE);
+  void enterState(SystemState& current, SystemState& prev, SystemState next) {
+    if (current != next) {
+        prev = current;
+        current = next;
+        Serial.print("[System] Entering state: ");
+        Serial.println(stateToString(next));
     }
   }
 
-  static bool printedOnce = false;
-
-  if (!printedOnce && millis() > 7000) {  // wait until RTC check has run at least once
-    printStatus();
-    printedOnce = true;
+  const char* stateToString(SystemState state) {
+    switch(state) {
+        case IDLE: return "IDLE";
+        case PRESYNC: return "PRESYNC";
+        case SYNC: return "SYNC";
+        case EXITSYNC: return "EXITSYNC";
+        case PREDELAY: return "PREDELAY";
+        case DELAY: return "DELAY";
+        case EXITDELAY: return "EXITDELAY";
+        default: return "UNKNOWN";
+    }
   }
 
-  // === 🔧 CHANGED: Sync lights with speaker only in ACTIVE
-  if (currentState == SystemState::ACTIVE) {
-    int currentTrack = SpeakerController::getLastTrack();
-    if (currentTrack != lastSyncedTrack && currentTrack > 0 && currentTrack <= NUM_TRACKS) {
-      lastSyncedTrack = currentTrack;
+  static int nextTrack = 1;
 
-      const FadeParams& params = fadeTable[currentTrack - 1];
+  SystemState currentState = IDLE;
+  SystemState prevState = IDLE;
 
-      // Skip missing track (e.g. track 13 is manually set to {0,0})
-      if (params.brightnessStepUs == 0 || params.cyclesPerStep == 0) {
-        Serial.println("[System] Track has no fade params. Skipping light sync.");
-      } else {
-        LightController::start(currentTrack, params.brightnessStepUs, params.cyclesPerStep);
-        Serial.print("[System] Syncing Track ");
-        Serial.print(currentTrack);
-        Serial.print(" → Fade Pattern ");
-        Serial.print(currentTrack); // ✅ Human-friendly: pattern = track number
-        Serial.println();
+  unsigned long delayStart = 0;
+  unsigned long currentDelay = 0;
 
-        Serial.print("[System] Light sync triggered with fade params → ");
-        Serial.print("brightnessStepUs = ");
-        Serial.print(params.brightnessStepUs);
-        Serial.print(", cyclesPerStep = ");
-        Serial.println(params.cyclesPerStep);
+  bool manualOverrideEnabled = false;
+  SystemState overrideState = IDLE; 
+
+  static bool gDelayEnabled = true; // default ON for production
+  bool isDelayEnabled() { return gDelayEnabled; }
+  void setDelayEnabled(bool enabled) { gDelayEnabled = enabled; }
+
+  void forceSystemState(SystemState state) {
+    manualOverrideEnabled = true;
+    systemPrint("[System] Manual override enabled.");
+    overrideState = state;
+
+    if (state == IDLE) {
+      // Stop peripherals right away so 'force_idle' feels instant.
+      Speaker::pauseTrack();
+      Light::pauseFade();
+    }
+  }
+
+  void releaseOverride() {
+    manualOverrideEnabled = false;
+    systemPrint("[System] Manual override released.");
+  }
+
+  void begin() {
+    Light::init();
+    Speaker::init(Serial1);
+  }
+
+  void updateSystemState() {
+    // Always update low-level FSMs
+    Speaker::updateSpeakerState();
+    Light::updateLightState();
+
+    static bool hasOverrideTakenEffect = false;
+    static bool syncInitialized = false;
+
+    if (manualOverrideEnabled) {
+      if (!hasOverrideTakenEffect && overrideState != currentState) {
+        systemPrint("Current State: ");
+        systemPrintln(stateToString(currentState));
+
+        systemPrint("Override State: ");
+        systemPrintln(stateToString(overrideState));
+
+        systemPrint("Forcing override state.");
+        enterState(currentState, prevState, overrideState);
+        hasOverrideTakenEffect = true;
+        return;
+        /*
+          State Machine Rule:
+            If you’re transitioning between states, 
+            you usually do not continue running the rest of the current state’s logic in the same cycle.
+        */
       }
+    } else {
+      hasOverrideTakenEffect = false; // Reset flag when override is no longer active
     }
 
-    SpeakerState currentState = SpeakerController::getState();
-    if (prevSpeakerState == SpeakerState::PLAYING && currentState != SpeakerState::PLAYING) {
-      RelayController::turnOff();
-      LightController::stop();
-      Serial.println("[System] Track ended → amp off, lights off.");
+    // Reset SYNC entry guard when not in SYNC
+    if (currentState != SYNC) { syncInitialized = false; }
 
-      delay(3000);  // Optional: quiet time between tracks
-      RelayController::turnOn();
-      delay(100);   // Allow relay/amp to settle
-      SpeakerController::start();
-    }
-    prevSpeakerState = currentState;
-  } else {
-    // 🔧 CHANGED: always stop in IDLE
-    LightController::stop();
-    lastSyncedTrack = -1;
-  }
-}
+    switch (currentState) {
 
-void SystemManager::setState(SystemState newState) {
-  if (newState == currentState) return;
+      case IDLE: {
+        Speaker::pauseTrack();
+        Light::pauseFade();
+        systemPrint("System's IDLE");
+        break;
+      }
 
-  currentState = newState;
+      case PRESYNC: {
+        // Pick random track & light pattern
+        nextTrack = getRandom(1, TOTAL_TRACKS, Speaker::currentTrack);
+        systemPrint("[Speaker] Selected new track: ");
+        systemPrintln(nextTrack);
 
-  if (DEBUG_MODE_SYSTEM) {
-    debugPrint("[System] Transition to ");
-    debugPrintln(newState == SystemState::ACTIVE ? "ACTIVE" : "IDLE");
-  }
+        const LightPattern& pattern = lightPatterns[nextTrack - 1];
+        systemPrint("[Light] Selected pattern — step: ");
+        systemPrint(pattern.brightnessStepUs);
+        systemPrint(" µs, cycles: ");
+        systemPrintln(pattern.cyclesPerStep);
+        Light::setPattern(pattern.brightnessStepUs, pattern.cyclesPerStep);
 
-  if (newState == SystemState::ACTIVE) {
-    RelayController::turnOn();
-    SpeakerController::start();
-    // 🔧 REMOVED: LightController::start() — now triggered by speaker loop
-  } else {
-    RelayController::turnOff();
-    SpeakerController::stop();
-    LightController::stop();
-  }
-}
+        enterState(currentState, prevState, SYNC);
+        break;
+      }
 
-SystemState SystemManager::getState() {
-  return currentState;
-}
+      case SYNC: {
+        // Run entry actions exactly once per SYNC state
+        if (!syncInitialized) {
+          Speaker::startPlaybackWithTrack(nextTrack, 1);
+          Light::startFadeIn();
+          syncInitialized = true; // guard to avoid re-triggering each loop
+        }
+        // Progress when speaker finishes
+        if (Speaker::updateSpeakerState() == Speaker::IDLE) {
+          enterState(currentState, prevState, EXITSYNC);
+        }
+        break;
+      }
 
-void SystemManager::printStatus() {
-  debugPrint("[System] State: ");
-  debugPrintln(currentState == SystemState::ACTIVE ? "ACTIVE" : "IDLE");
-  SpeakerController::printStatus();
-  LightController::printCurrentState();
-}
+      case EXITSYNC: {
+        Light::pauseFade();
+        if (isDelayEnabled())
+          enterState(currentState, prevState, PREDELAY); // System runs the delay
+        else
+          enterState(currentState, prevState, PRESYNC);  // No delay, return to sync
+        break;
+      }
 
-void SystemManager::suppressRTCFor(unsigned long durationMs) {
-  manualOverrideUntil = millis() + durationMs;
-}
+      case PREDELAY: {
+        currentDelay = DELAYS[getRandom(0, TOTAL_DELAYS - 1)];
+        systemPrint("[Delay] Waiting ");
+        systemPrint(currentDelay);
+        systemPrintln(" ms...");
+        delayStart = millis();
+        enterState(currentState, prevState, DELAY);
+        break;
+      }
 
-// void SystemManager::heartbeat() {
+      case DELAY: {
+        if (millis() - delayStart > currentDelay) {
+          systemPrintln("[Delay] Done.");
+          enterState(currentState, prevState, EXITDELAY);
+        }
+        break;
+      }
 
-// }
+      case EXITDELAY: {
+        enterState(currentState, prevState, PRESYNC);
+        break;
+      }
+    } // end switch (currentState)
+  } // end updateSystemState()
+} // end namespace SystemManager

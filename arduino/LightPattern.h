@@ -2,7 +2,7 @@
 
 /*
  * ========================================================================
- *  FadeTable.h
+ *  LightPattern.h
  *  ----------------------------------------------------------------------
  *  Defines per-track light fade parameters manually tuned to sync with
  *  the duration and character of each audio file.
@@ -23,13 +23,13 @@
  * ========================================================================
  */
 
-struct FadeParams {
-  int brightnessStepUs;
-  int cyclesPerStep;
+struct LightPattern {
+    unsigned int brightnessStepUs;
+    unsigned int cyclesPerStep;
 };
 
-// Track 13 is missing. So index 12 will be a dummy and skipped.
-const FadeParams fadeTable[] = {
+// Track 13 is missing
+const LightPattern lightPatterns[] = {
   {  56, 2 },  // 0001
   {  46, 2 },  // 0002
   { 154, 6 },  // 0003
@@ -57,4 +57,4 @@ const FadeParams fadeTable[] = {
 };
 
 // Total number of entries for boundary check
-const int NUM_TRACKS = sizeof(fadeTable) / sizeof(fadeTable[0]);
+constexpr int TOTAL_PATTERNS = sizeof(lightPatterns) / sizeof(lightPatterns[0]);
