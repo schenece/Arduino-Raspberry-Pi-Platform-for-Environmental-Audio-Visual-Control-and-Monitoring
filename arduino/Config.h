@@ -16,9 +16,9 @@
 #define DIMMER_PSM_PIN        3   // Phase control output pin (controls TRIAC pulse)
 
 // ==================== Default System Behavior ====================
-#define ACTIVE_START_HOUR       19
-#define ACTIVE_START_MINUTE     30
-#define ACTIVE_DURATION_HOUR    10
+#define ACTIVE_START_HOUR       11
+#define ACTIVE_START_MINUTE     0
+#define ACTIVE_DURATION_HOUR    1
 #define ACTIVE_DURATION_MINUTE  0
 
 // Why not #define? 

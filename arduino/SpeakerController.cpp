@@ -1,3 +1,27 @@
+// ================================================================
+//  File: SpeakerController.cpp
+//  Role: DFPlayer Mini control + speaker playback FSM.
+//
+//  Responsibilities
+//  ----------------
+//  • Initialize and control the DFPlayer Mini (UART).
+//  • Manage a simple state machine: IDLE → PLAYING → (WAITING) → IDLE.
+//  • Provide manual controls (pause/resume/next/prev) and track selection.
+//  • Coordinate with Light controller during tuning (restart light pattern).
+//
+//  Timing & Reliability Notes
+//  --------------------------
+//  • DFPlayer UART calls can block briefly; keep prints/logging throttled.
+//  • The BUSY pin is polled to determine active playback (LOW = playing).
+//  • Avoid heavy Serial/SD work inside hot paths to limit timing jitter.
+//  • Debounce completion with MIN_PLAY_DURATION_MS to ignore spurious BUSY glitches.
+//
+//  Editing Guidelines
+//  ------------------
+//  • Keep the state machine transitions inside updateSpeakerState() explicit.
+//  • Use startPlayback()/startPlaybackWithTrack() instead of playTrack() externally.
+//  • When adding logs, throttle them; USB CDC may stall and affect timing.
+// ================================================================
 #define speakerPrint(x)   if (DEBUG_MODE && DEBUG_MODE_SPEAKER) debugPrint(x)
 #define speakerPrintln(x) if (DEBUG_MODE && DEBUG_MODE_SPEAKER) debugPrintln(x)
 
@@ -7,10 +31,13 @@
 #include "LightController.h"
 #include "SystemManager.h"
 
+// === Speaker Controller Namespace ===
 namespace Speaker {
 
+  // Cached logical volume (0..30) mirrored to DFPlayer on setVolume().
   int currentVolume = DEFAULT_VOLUME;
 
+  // Clamp and mirror to DFPlayer via UART; consider throttling callers if you add UI scrubbing.
   void setVolume(int vol) {
     currentVolume = constrain(vol, 0, 30);
     player.volume(currentVolume);
@@ -18,32 +45,40 @@ namespace Speaker {
     speakerPrintln(currentVolume);
   }
 
+  // Returns the cached logical volume; does not query DFPlayer.
   int getVolume() {
     return currentVolume;
   }
 
+  // Whether to insert random delays between plays (production pattern control).
   static bool gDelayEnabled = true;  // default ON for production
   bool isDelayEnabled() { return gDelayEnabled; }
   void setDelayEnabled(bool enabled) { gDelayEnabled = enabled; }
 
+  // WAITING state bookkeeping; used when delay patterns are enabled.
   unsigned long waitStartTime = 0;
   unsigned long waitDurationMillis = 0;
   int lastDelayIndex = -1;
 
+  // Playback plan: current track number, target total plays, and completed count.
   int currentTrack = 1;
   int targetPlayCount = 1;
   int completedPlayCount = 0;
 
+  // Hardware driver instance; must be initialized via init(Stream&).
   DFRobotDFPlayerMini player;
   
   SpeakerState currentState = IDLE;
   SpeakerState prevState = IDLE;
 
+  // Debounce: we confirm BUSY transitioned to active once before counting a play,
+  // and require a minimum play duration to avoid false end-detections.
   bool playbackStarted = false;
 
   unsigned long playbackStartMillis = 0;
-  const unsigned long MIN_PLAY_DURATION_MS = 1000; 
+  const unsigned long MIN_PLAY_DURATION_MS = 1000; // ignore completions shorter than this
 
+  // Centralized transition helper: updates prev/current and emits throttled debug output.
   void enterState(SpeakerState& current, SpeakerState& prev, SpeakerState next) {
     if (current != next) {
         prev = current;
@@ -53,12 +88,13 @@ namespace Speaker {
     }
   }
 
+  // Initialize DFPlayer transport + defaults; safe to call once at boot.
   bool init(Stream& serial) { 
-    Serial1.begin(9600);
-    pinMode(DFPLAYER_BUSY_PIN, INPUT_PULLUP); 
+    Serial1.begin(9600);              // Hardware UART to DFPlayer
+    pinMode(DFPLAYER_BUSY_PIN, INPUT_PULLUP); // LOW = playing, per DFPlayer modules
     delay(200);                                   
     
-    if (!player.begin(serial, true, false)) {
+    if (!player.begin(serial, true, false)) { // use provided Stream; disable feedback noise
         Serial.println("[Speaker] DFPlayer initialization failed.");
         Serial.print("Error type: "); Serial.println(player.readType());
         Serial.print("Error value: "); Serial.println(player.read());
@@ -66,7 +102,7 @@ namespace Speaker {
     }
     Serial.println("[Speaker] Init complete.");
 
-    player.volume(DEFAULT_VOLUME); 
+    player.volume(DEFAULT_VOLUME);   // apply default volume to device
     enterState(currentState, prevState, IDLE);
     
     return true;
@@ -87,6 +123,7 @@ namespace Speaker {
     enterState(currentState, prevState, IDLE);
   }
 
+  // Update the logical current track; bounds-checked against TOTAL_TRACKS.
   int setTrack(int trackNumber) {
     if (trackNumber < 1 || trackNumber > TOTAL_TRACKS) {
         return false;
@@ -100,19 +137,20 @@ namespace Speaker {
     completedPlayCount = 0;
   }
 
-  // BAD: Directly calling playTrack() from controller logic
+  // NOTE: Controller-internal. External callers should use startPlayback()/startPlaybackWithTrack().
+  // Directly calling playTrack() bypasses some state-machine bookkeeping.
   bool playTrack() {
     player.play(currentTrack);
     speakerPrint("[Speaker] Playing track ");
     speakerPrintln(currentTrack);
-    // When tuning (DEBUG mode), restart light pattern on each track start
+    // When tuning (DEBUG mode), restart the light fade so audio/visual stay aligned.
     if (DEBUG_MODE) {
       Light::startFadeIn();
     }
     return true;
   }
 
-  // GOOD: Only use startPlayback() externally
+  // Preferred entry point: sets state and resets debounce markers.
   void startPlayback() {
     playTrack();
     playbackStarted = false;
@@ -120,16 +158,19 @@ namespace Speaker {
     enterState(currentState, prevState, PLAYING);
   }
 
+  // Convenience wrapper to set track and target count before starting.
   void startPlaybackWithTrack(int track, int targetPlayCount) {
     setTrack(track);
     setTargetPlayCount(targetPlayCount);
     startPlayback();
   }
 
+  // DFPlayer BUSY pin: LOW = currently playing, HIGH = idle/ready.
   bool isPlaying() {
     return digitalRead(DFPLAYER_BUSY_PIN) == LOW;  // LOW means actively playing
   }
 
+  // Guard against invalid transitions; DFPlayer commands are sent only when meaningful.
   void pauseTrack() {
     if (currentState == PLAYING) {
       player.pause();
@@ -160,6 +201,8 @@ namespace Speaker {
     return currentTrack;
   }
 
+  // Tick the speaker FSM; returns the current state. Some branches return early to
+  // avoid extra work within a single loop iteration (important for timing elsewhere).
   SpeakerState updateSpeakerState() {
     
     // if (currentState == prevState) return currentState;
@@ -171,7 +214,7 @@ namespace Speaker {
         break;
       
       case PLAYING: {
-        // Wait until playback has truly started
+        // Phase A: wait for BUSY to assert once so we know playback really started.
         if (!playbackStarted) {      
           if (isPlaying()) {
               // Serial.println("[Debug] Playback confirmed — isPlaying() = true");
@@ -185,7 +228,8 @@ namespace Speaker {
           return currentState;
         }         
 
-        // Still playing — do nothing
+        // Phase B: while BUSY is asserted, do minimal work; optionally print at 1 Hz.
+        // Throttling prints avoids USB CDC stalls.
         if (isPlaying()) {
           static unsigned long lastStillMsg = 0;
           unsigned long now = millis();
@@ -198,7 +242,8 @@ namespace Speaker {
           return currentState;
         }
 
-        // Debounce: has it played long enough to be considered done?
+        // Phase C: playback appears finished; verify it exceeded MIN_PLAY_DURATION_MS
+        // to filter spurious BUSY glitches or very short spurts.
         if (millis() - playbackStartMillis < MIN_PLAY_DURATION_MS) {
           return currentState;  // Ignore premature false "IDLE"
         }
@@ -208,6 +253,7 @@ namespace Speaker {
         SystemManager::noteProgress();  // heartbeat: one play completed
         completedPlayCount++;
 
+        // Decide whether to stop or loop/restart.
         if (completedPlayCount >= targetPlayCount) {
           enterState(currentState, prevState, IDLE);
         } else {
@@ -223,6 +269,7 @@ namespace Speaker {
           // But if you already return, control never reaches 'break;' anyway — the function ends right there.
       
       case WAITING:
+        // Used when delay patterns are enabled between plays.
         if (millis() - waitStartTime < waitDurationMillis) {
             return currentState;  // Still waiting
         }
@@ -247,8 +294,9 @@ namespace Speaker {
       return currentState;
   }
 
-  // Set a total number of playback attempts (or clip plays), 
-  // not necessarily repeats of the same track.
+  // Playback helpers — choose tracks according to a strategy.
+  // Note: These set up a plan, then delegate to startPlaybackWithTrack().
+  // The total play count refers to total plays, not "loop N times" exactly.
   void playbackShuffle(int playCount) {
     int next = getRandom(1, TOTAL_TRACKS, currentTrack);
     speakerPrint("[Speaker] Selected new track: ");

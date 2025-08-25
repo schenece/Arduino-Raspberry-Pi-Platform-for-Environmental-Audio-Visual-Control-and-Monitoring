@@ -1,3 +1,26 @@
+// ================================================================
+//  File: SdStorage.cpp
+//  Role: Lightweight SD-card persistence for logs and config.
+//
+//  Responsibilities
+//  ----------------
+//  • Initialize SD (SPI) and provide simple logging (`log()`).
+//  • Persist/load configuration (schedule + volume) via config.txt.
+//  • Offer basic inspection/maintenance helpers (dump/clear).
+//
+//  Timing & Reliability Notes
+//  --------------------------
+//  • SD writes can block for tens to >100 ms (FAT ops, sector erase/program).
+//  • `log()` also queries the RTC over I²C — another potential stall.
+//  • Avoid calling `log()` in hot timing paths (e.g., between ZC and TRIAC fire).
+//    Prefer edge-triggered, infrequent events or queue logs for later.
+//
+//  Editing Guidelines
+//  ------------------
+//  • Keep APIs allocation-free and short; callers may be in time-sensitive loops.
+//  • Do not add Serial prints in hot loops; use `debugPrint*` sparingly.
+//  • Preserve the critical flag behavior (only-log-when-critical unless test mode).
+// ================================================================
 #include "SdStorage.h"
 #include "common_utils.h"
 #include <SPI.h>
@@ -13,6 +36,8 @@ namespace SdStorage {
 
   static File logFile;
 
+  // Initialize SD SPI interface and report status. Keep this short; callers
+  // typically invoke once during setup().
   bool begin() {
     if (!SD.begin(SD_CS_PIN)) {
       Serial.println("[Logger] SD init failed!");
@@ -24,6 +49,13 @@ namespace SdStorage {
     return true;
   }
 
+  // Append a single log line with an RTC timestamp.
+  // Behavior:
+  //  • When !isTestMode() and !critical: no-op to avoid runtime overhead.
+  //  • On write: open → timestamp via RTC → message → close (blocking SPI + I²C).
+  // Notes:
+  //  • Opening/closing per call is simple and robust; batching would reduce stalls,
+  //    but increases complexity (consider only if needed).
   void log(const String& message, bool critical) {
     if (!isTestMode() && !critical) return;
 
@@ -38,6 +70,7 @@ namespace SdStorage {
     // debugPrintln("[Logger] Log file opened successfully.");
     // debugPrintln("[Logger] Querying RTC...");
 
+    // RTC timestamp: may block briefly; avoid invoking from hot timing paths.
     DateTime now = RtcScheduler::rtc.now();  // Use RTC timestamp
     if (!now.isValid()) {
       logFile.print("INVALID TIME");  // Fallback label
@@ -51,6 +84,8 @@ namespace SdStorage {
     debugPrintln("[Logger] Log written: " + message);
   }
 
+  // Dump the contents of LOG.TXT to Serial for quick inspection.
+  // Intended for manual use via the CLI; avoid calling from time-critical code.
   void dumpLogs() {
     logFile = SD.open(LOG_FILENAME, FILE_READ);
     if (!logFile) {
@@ -65,6 +100,7 @@ namespace SdStorage {
     logFile.close();
   }
 
+  // Print config.txt (verbatim) to Serial. Useful for debugging current settings.
   void dumpConfig() {
     File f = SD.open("config.txt", FILE_READ);
     if (!f) {
@@ -83,6 +119,7 @@ namespace SdStorage {
     f.close();
   }
 
+  // Remove config.txt if present. No-op otherwise.
   void clearConfig() {
     if (SD.exists("config.txt")) {
       SD.remove("config.txt");
@@ -92,11 +129,16 @@ namespace SdStorage {
     }
   }
 
+  // Delete LOG.TXT (fresh log on next write).
   void clear() {
     SD.remove(LOG_FILENAME);
     debugPrintln("[Logger] Log file cleared.");
   }
 
+  // Persist the current in-memory configuration to config.txt.
+  // Implementation notes:
+  //  • Overwrite strategy: remove then write fresh file (safer on Arduino SD libs).
+  //  • Writes are blocking; avoid calling in flicker-sensitive windows.
   void saveConfigToSD() {
     // Portable overwrite for Arduino SD: remove old file, then write a fresh one.
     SD.remove("config.txt");
@@ -118,6 +160,12 @@ namespace SdStorage {
     debugPrintln("[SD] config.txt saved");
   }
 
+  // Load configuration from config.txt, if present.
+  // Parsing strategy:
+  //  • Read line-by-line, split on '=', trim, and update local temporaries.
+  //  • Apply all settings atomically after parsing (prevents partial updates).
+  // Defaults:
+  //  • If file is missing, keep compiled/default values and return quietly.
   void loadConfigFromSD() {
     File configFile = SD.open("config.txt", FILE_READ);
     if (!configFile) {
